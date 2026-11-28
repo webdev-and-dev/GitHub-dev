@@ -1,0 +1,236 @@
+name: 🤖 終極合體版：深度好感度變臉＋防作弊鎖死＋好感度查詢＋完整JSON紀錄
+
+on:
+  issues:
+    types: [opened]
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+jobs:
+  super-auto-reply:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+      contents: write
+    steps:
+      - name: 啟動深度好感度系統與查詢指令
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const sender = context.payload.sender.login;
+            const eventName = context.eventName;
+            const targetNumber = context.issue.number;
+
+            if (sender.endsWith('[bot]') || sender === 'github-actions') {
+              return;
+            }
+
+            const taipeiTime = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' });
+
+            // 1. 讀取好感度資料庫.json
+            let db = {};
+            let dbSha = null;
+            try {
+              const { data: dbFile } = await github.rest.repos.getContent({
+                owner, repo, path: '好感度資料庫.json'
+              });
+              db = JSON.parse(Buffer.from(dbFile.content, 'base64').toString('utf8'));
+              dbSha = dbFile.sha;
+            } catch (e) {}
+
+            // 初始化或補齊訪客的 JSON 欄位結構
+            if (!db[sender]) {
+              db[sender] = { score: 0, visits: 0, labels: [], warnings: [] };
+            }
+            if (!db[sender].labels) db[sender].labels = [];
+            if (!db[sender].warnings) db[sender].warnings = [];
+
+            // 輔助函式：根據分數取得關係稱謂
+            function getRelationTitle(score) {
+              if (score < 0) return '💀 敵對黑名單觀察對象';
+              if (score < 20) return '😐 路過的陌生人';
+              if (score < 50) return '🙂 友善的熟面孔';
+              if (score < 100) return '🔥 超級死黨';
+              return '👑 滿級 VIP 榮譽貴賓';
+            }
+
+            // 輔助函式：貼上 GitHub 標籤並同步寫入 JSON 資料庫
+            async function applyAndRecordLabel(labelName, colorHex, desc) {
+              try {
+                await github.rest.issues.createLabel({
+                  owner, repo, name: labelName, color: colorHex, description: desc
+                });
+              } catch (e) {}
+
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number: targetNumber, labels: [labelName]
+              });
+
+              if (!db[sender].labels.includes(labelName)) {
+                db[sender].labels.push(labelName);
+              }
+            }
+
+            // ================= 0. 最高警戒：防竄改好感度資料庫守衛 =================
+            if (eventName === 'pull_request_target' && sender !== owner) {
+              const { data: prFiles } = await github.rest.pulls.listFiles({
+                owner, repo, pull_number: targetNumber, per_page: 100
+              });
+
+              const tamperedDb = prFiles.some(f => f.filename === '好感度資料庫.json');
+              if (tamperedDb) {
+                db[sender].score = Math.min(0, db[sender].score) - 100;
+                db[sender].visits += 1;
+
+                const cheatLabel = '🚨 企圖竄改資料庫・已封死';
+                await applyAndRecordLabel(cheatLabel, 'B60205', '試圖透過 PR 修改好感度資料庫');
+                db[sender].warnings.push(`${taipeiTime} - 企圖透過 PR 竄改好感度資料庫（重扣 100 分並封鎖 PR）`);
+
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: targetNumber,
+                  body: `### 🚨 【最高級別防作弊警報】偵測到非法竄改行為！\n\n` +
+                        `抓到了，**@${sender}**！你竟然企圖透過 Pull Request 偷改 \`好感度資料庫.json\`？！\n` +
+                        `* **懲罰處分**：好感度重扣 **\`-100\` 分**（目前好感度：**\`${db[sender].score}\` 分**），犯罪紀錄與標籤已永久寫入 JSON 資料庫！\n` +
+                        `* **系統動作**：此 PR 已被立即關閉並**永久鎖定對話**！`
+                });
+
+                await github.rest.pulls.update({
+                  owner, repo, pull_number: targetNumber, state: 'closed'
+                });
+
+                await github.rest.issues.lock({
+                  owner, repo, issue_number: targetNumber, lock_reason: 'spam'
+                });
+
+                await github.rest.repos.createOrUpdateFileContents({
+                  owner, repo, path: '好感度資料庫.json',
+                  message: `🚨 防作弊系統：記錄 @${sender} 竄改資料庫警告（-100分）`,
+                  content: Buffer.from(JSON.stringify(db, null, 2)).toString('base64'),
+                  ...(dbSha ? { sha: dbSha } : {})
+                });
+                return;
+              }
+            }
+
+            if (eventName === 'pull_request_target' && context.payload.action === 'synchronize') {
+              return;
+            }
+
+            let rawText = '';
+            if (eventName === 'issues') {
+              rawText = (context.payload.issue.title || '') + '\n' + (context.payload.issue.body || '');
+            } else if (eventName === 'pull_request_target') {
+              rawText = (context.payload.pull_request.title || '') + '\n' + (context.payload.pull_request.body || '');
+            } else if (eventName === 'issue_comment') {
+              rawText = context.payload.comment.body || '';
+            }
+            const cleanText = rawText.trim();
+
+            // ================= 1.5 優先處理：查詢好感度指令（@帳號/好感度 或 /好感度） =================
+            const queryMatch = cleanText.match(/@([a-zA-Z0-9-]+)\s*\/好感度/);
+            if (queryMatch || cleanText.includes('/好感度')) {
+              const targetUser = queryMatch ? queryMatch[1] : sender;
+              // 比對帳號時忽略大小寫差異
+              const matchedKey = Object.keys(db).find(k => k.toLowerCase() === targetUser.toLowerCase());
+
+              if (!matchedKey) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: targetNumber,
+                  body: `🔍 **【好感度資料庫查詢結果】**\n\n資料庫中目前查無 **@${targetUser}** 的任何互動紀錄（尚未造訪過本儲存庫，初始好感度為 \`0\` 分）。`
+                });
+              } else {
+                const record = db[matchedKey];
+                const title = getRelationTitle(record.score);
+                const labelsText = (record.labels && record.labels.length > 0)
+                  ? record.labels.map(l => `\`${l}\``).join('、')
+                  : '無';
+                const warningsText = (record.warnings && record.warnings.length > 0)
+                  ? record.warnings.map(w => `\n  * ${w}`).join('')
+                  : ' 無（優良公民！）';
+
+                const profileCard = [
+                  `### 🔍 【好感度資料庫檔案調閱】@${matchedKey}`,
+                  ``,
+                  `* **目前好感度**：**\`${record.score}\` 分**`,
+                  `* **關係等級**：${title}`,
+                  `* **累積來訪次數**：\`${record.visits}\` 次`,
+                  `* **獲得標籤紀錄**：${labelsText}`,
+                  `* **歷史警告明細**（共 \`${record.warnings ? record.warnings.length : 0}\` 次）：${warningsText}`
+                ].join('\n');
+
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: targetNumber,
+                  body: profileCard
+                });
+              }
+              return; // 純查詢指令不額外加減好感度，直接結束
+            }
+
+            db[sender].visits += 1;
+            let currentScore = db[sender].score;
+
+            // ================= 2. 優先處理：/呼叫管理 =================
+            if (cleanText.includes('/呼叫管理')) {
+              await applyAndRecordLabel('🚨 緊急呼叫管理員', 'D93F0B', '訪客使用指令呼叫管理員');
+
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: targetNumber,
+                body: `### 🚨 【最高緊急警報・管理員召喚系統】 🚨\n\n` +
+                      `報告最高指揮官 **@${owner}**！訪客 **@${sender}**（目前好感度：\`${currentScore}\` 分）觸發了緊急呼叫指令！\n` +
+                      `> **呼叫內容摘要**：${cleanText.replace('/呼叫管理', '').trim() || '（未填寫附加說明，請速至現場查看！）'}`
+              });
+
+              await github.rest.repos.createOrUpdateFileContents({
+                owner, repo, path: '好感度資料庫.json',
+                message: `🤖 更新 @${sender} 互動與標籤紀錄（觸發呼叫管理）`,
+                content: Buffer.from(JSON.stringify(db, null, 2)).toString('base64'),
+                ...(dbSha ? { sha: dbSha } : {})
+              });
+              return;
+            }
+
+            // ================= 3. 計算本次行為好感度加減分與警告紀錄 =================
+            const taipeiHour = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' })).getHours();
+            const toxicWords = ['爛', '垃圾', '快點', '白痴', '智障', '廢物', '滾', '無聊'];
+            const politeWords = ['請問', '謝謝', '感謝', '幫忙', '辛苦', '你好', '您好', '請教'];
+
+            let scoreChange = 0;
+            let behaviorNote = '';
+
+            if (toxicWords.some(w => cleanText.includes(w)) || cleanText.length < 5) {
+              scoreChange = -15;
+              behaviorNote = cleanText.length < 5 ? '字數太少敷衍了事' : '出言不遜包含違禁詞';
+              
+              await applyAndRecordLabel('⚠️ 言行不當警告', 'E99695', '發言過短或包含違禁詞遭系統警告');
+              db[sender].warnings.push(`${taipeiTime} - ${behaviorNote}（扣 15 分）`);
+            } else if (politeWords.some(w => cleanText.includes(w))) {
+              scoreChange = 15;
+              behaviorNote = '語氣誠懇有禮貌';
+            } else if (taipeiHour >= 1 && taipeiHour < 6) {
+              scoreChange = 2;
+              behaviorNote = '深夜熬夜來訪';
+            } else {
+              scoreChange = 5;
+              behaviorNote = '正常互動發言';
+            }
+
+            currentScore += scoreChange;
+            db[sender].score = currentScore;
+
+            // ================= 4. 根據最新好感度，決定從頭到尾完全不同的態度與台詞 =================
+            const relationTitle = getRelationTitle(currentScore);
+            let fullDialogue = '';
+
+            if (currentScore < 0) {
+              fullDialogue = scoreChange < 0
+                ? `又是你 @${sender}？本系統的忍耐是有限度的，你的警告紀錄已經記在資料庫裡了，再亂講話就別怪我不客氣！`
+                : `哼，@${sender}，別以為今天講幾句正常的話我就會忘記你之前的警告紀錄。有事快說，說完快走。`;
+            } else if (currentScore < 20) {
+              fullDialogue = scoreChange < 0
+                ? `@${sender}，我們才剛認識沒多久，你已經被記上一筆警告了，請注意你的發言字數與基本禮貌。`
+                : `你好 @${sender}。系統已收到你的訊息，由於我們還不太熟，我會照標準程序幫你轉達。`;
